@@ -3411,3 +3411,180 @@ def admin_vet_vendas(
         dict(zip(colunas, linha))
         for linha in linhas
     ]
+
+
+# ============================================================================
+# BLOCO "INTEGRACAO" -- anexar no FIM do api_portal.py (mesmo processo de blocos vet).
+# Objetivo: entregar ao app PromotoresVet (Gestao de Campo) os numeros dos vendedores
+# da veterinaria (faturamento + metas por cesta com realizado), SEM sessao de CPF.
+#
+# Seguranca (regras 5, 6 e 17 da documentacao):
+#   - Rota exclusiva servidor-para-servidor: exige o cabecalho X-Integracao-Key igual a
+#     variavel de ambiente INTEGRACAO_KEY (Render). A chave NUNCA vai para o navegador:
+#     ela fica so nas variaveis do Vercel (PORTAL_INTEGRACAO_KEY) e e usada por api/_lib/portal_vet.js.
+#   - Sem INTEGRACAO_KEY configurada, a rota responde 503 (fica desligada).
+#   - So leitura. Nao altera portal.vendas nem nenhuma tabela. So enxerga cod_reps que
+#     estao em portal.vet_representantes (nao serve vendedor comum).
+#   - Limite de 60 cod_reps por chamada. Comparacao da chave em tempo constante.
+#
+# ATENCAO ao colar: este bloco usa 'app', 'Header', 'HTTPException', 'Query' do FastAPI e
+# a funcao conectar_banco() que ja existe no api_portal.py.
+# ============================================================================
+import hmac as _hmac
+import os as _os
+from datetime import date as _date, datetime as _datetime, timedelta as _timedelta
+
+try:
+    from fastapi import Header as _Header, HTTPException as _HTTPException, Query as _Query
+except Exception:  # pragma: no cover
+    raise
+
+
+def _integ_conectar():
+    """Reaproveita a funcao de conexao ja existente no api_portal.py (le RENDER_DATABASE_URL, SSL obrigatorio)."""
+    return conectar_banco()
+
+
+def _integ_autorizar(chave):
+    esperada = _os.environ.get("INTEGRACAO_KEY", "")
+    if not esperada:
+        raise _HTTPException(status_code=503, detail="Integracao desligada.")
+    if not chave or not _hmac.compare_digest(str(chave), esperada):
+        raise _HTTPException(status_code=401, detail="Nao autorizado.")
+
+
+def _integ_data(texto, padrao):
+    if not texto:
+        return padrao
+    try:
+        return _datetime.strptime(texto, "%Y-%m-%d").date()
+    except ValueError:
+        raise _HTTPException(status_code=400, detail="Data invalida. Use AAAA-MM-DD.")
+
+
+def _integ_mes_anterior_ano(d):
+    """Mesmo dia do ano anterior (29/02 vira 28/02)."""
+    try:
+        return d.replace(year=d.year - 1)
+    except ValueError:
+        return d.replace(year=d.year - 1, day=28)
+
+
+@app.get("/integracao/vet/representantes")
+def integracao_vet_representantes(x_integracao_key: str = _Header(default="")):
+    """Lista os representantes da veterinaria (para o gestor montar o vinculo consultor -> COD_REP)."""
+    _integ_autorizar(x_integracao_key)
+    sql = """
+        SELECT r.cod_rep, s.nome AS segmento,
+               (SELECT v.representante FROM portal.vendas v
+                 WHERE v.cod_rep = r.cod_rep ORDER BY v.dtemissao DESC LIMIT 1) AS representante
+          FROM portal.vet_representantes r
+          JOIN portal.vet_segmentos s ON s.id_segmento = r.id_segmento
+         WHERE r.ativo
+         ORDER BY s.nome, representante NULLS LAST, r.cod_rep
+    """
+    with _integ_conectar() as con, con.cursor() as cur:
+        cur.execute(sql)
+        linhas = cur.fetchall()
+    return {"representantes": [
+        {"cod_rep": int(l[0]), "segmento": l[1], "representante": l[2] or ("COD " + str(l[0]))}
+        for l in linhas
+    ]}
+
+
+@app.get("/integracao/vet/vendedores")
+def integracao_vet_vendedores(
+    cod_reps: str = _Query(..., description="COD_REPs separados por virgula"),
+    ref: str = _Query(default="", description="Data de referencia AAAA-MM-DD (padrao: hoje)"),
+    x_integracao_key: str = _Header(default=""),
+):
+    """Numeros por vendedor na data de referencia:
+       - faturamento do mes (dia 1 ate ref) e do mesmo periodo do ano anterior
+         (vendas menos devolucoes: portal.vendas ja traz devolucao negativa);
+       - metas vigentes na data (data_inicio <= ref <= data_fim) com o realizado da cesta
+         dentro do periodo da propria meta ate ref (mesma regra da lamina)."""
+    _integ_autorizar(x_integracao_key)
+    try:
+        lista = sorted({int(x) for x in cod_reps.split(",") if x.strip()})
+    except ValueError:
+        raise _HTTPException(status_code=400, detail="cod_reps invalido.")
+    if not lista:
+        raise _HTTPException(status_code=400, detail="Informe ao menos um cod_rep.")
+    if len(lista) > 60:
+        raise _HTTPException(status_code=400, detail="Maximo de 60 cod_reps por chamada.")
+
+    hoje = _date.today()
+    ref_d = _integ_data(ref, hoje)
+    ini_mes = ref_d.replace(day=1)
+    ini_ant = _integ_mes_anterior_ano(ini_mes)
+    ref_ant = _integ_mes_anterior_ano(ref_d)
+
+    with _integ_conectar() as con, con.cursor() as cur:
+        # 1) so vendedores da veterinaria
+        cur.execute("""
+            SELECT r.cod_rep, s.nome FROM portal.vet_representantes r
+              JOIN portal.vet_segmentos s ON s.id_segmento = r.id_segmento
+             WHERE r.ativo AND r.cod_rep = ANY(%s)""", (lista,))
+        validos = {int(a): b for a, b in cur.fetchall()}
+        if not validos:
+            return {"referencia": str(ref_d), "vendedores": []}
+        ids = sorted(validos)
+
+        # 2) nome do representante (venda mais recente)
+        cur.execute("""
+            SELECT DISTINCT ON (cod_rep) cod_rep, representante
+              FROM portal.vendas WHERE cod_rep = ANY(%s)
+             ORDER BY cod_rep, dtemissao DESC""", (ids,))
+        nomes = {int(a): b for a, b in cur.fetchall()}
+
+        # 3) faturamento total no mes e no mesmo periodo do ano anterior
+        cur.execute("""
+            SELECT cod_rep,
+                   COALESCE(SUM(valor_total_item) FILTER (WHERE dtemissao BETWEEN %s AND %s), 0),
+                   COALESCE(SUM(valor_total_item) FILTER (WHERE dtemissao BETWEEN %s AND %s), 0),
+                   COUNT(DISTINCT cliente_final) FILTER (WHERE dtemissao BETWEEN %s AND %s)
+              FROM portal.vendas
+             WHERE cod_rep = ANY(%s) AND dtemissao BETWEEN %s AND %s
+             GROUP BY cod_rep""",
+            (ini_mes, ref_d, ini_ant, ref_ant, ini_mes, ref_d, ids, ini_ant, ref_d))
+        fat = {int(a): (float(b), float(c), int(d)) for a, b, c, d in cur.fetchall()}
+
+        # 4) metas vigentes + realizado da cesta no periodo da meta (ate ref)
+        cur.execute("""
+            SELECT m.id_meta, m.cod_rep, c.nome, m.tipo, m.data_inicio, m.data_fim, m.valor_meta,
+                   COALESCE(SUM(CASE WHEN m.tipo = 'VALOR' THEN v.valor_total_item ELSE v.quantidade END), 0) AS realizado
+              FROM portal.vet_metas m
+              JOIN portal.vet_cestas c ON c.id_cesta = m.id_cesta
+              LEFT JOIN portal.vw_vet_cesta_itens ci ON ci.id_cesta = m.id_cesta
+              LEFT JOIN portal.vendas v
+                     ON v.cod_rep = m.cod_rep AND v.item_cod = ci.item_cod
+                    AND v.dtemissao BETWEEN m.data_inicio AND LEAST(m.data_fim, %s)
+             WHERE m.ativo AND m.cod_rep = ANY(%s)
+               AND m.data_inicio <= %s AND m.data_fim >= %s
+             GROUP BY m.id_meta, m.cod_rep, c.nome, m.tipo, m.data_inicio, m.data_fim, m.valor_meta
+             ORDER BY m.cod_rep, c.nome, m.data_inicio""", (ref_d, ids, ref_d, ref_d))
+        metas = {}
+        for id_meta, cod, cesta, tipo, di, df, vm, real in cur.fetchall():
+            metas.setdefault(int(cod), []).append({
+                "id_meta": int(id_meta), "cesta": cesta, "tipo": tipo,
+                "data_inicio": str(di), "data_fim": str(df),
+                "meta": float(vm), "realizado": float(real),
+            })
+
+    saida = []
+    for cod in ids:
+        f = fat.get(cod, (0.0, 0.0, 0))
+        saida.append({
+            "cod_rep": cod,
+            "representante": nomes.get(cod) or ("COD " + str(cod)),
+            "segmento": validos[cod],
+            "faturamento_mes": f[0],
+            "faturamento_mes_ano_anterior": f[1],
+            "clientes_mes": f[2],
+            "metas": metas.get(cod, []),
+        })
+    return {
+        "referencia": str(ref_d), "inicio_mes": str(ini_mes),
+        "periodo_ano_anterior": [str(ini_ant), str(ref_ant)],
+        "vendedores": saida,
+    }
