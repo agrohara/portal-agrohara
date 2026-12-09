@@ -3496,6 +3496,7 @@ def integracao_vet_representantes(x_integracao_key: str = _Header(default="")):
 def integracao_vet_vendedores(
     cod_reps: str = _Query(..., description="COD_REPs separados por virgula"),
     ref: str = _Query(default="", description="Data de referencia AAAA-MM-DD (padrao: hoje)"),
+    ini: str = _Query(default="", description="Inicio do periodo AAAA-MM-DD (padrao: dia 1 do mes da referencia)"),
     x_integracao_key: str = _Header(default=""),
 ):
     """Numeros por vendedor na data de referencia:
@@ -3516,6 +3517,10 @@ def integracao_vet_vendedores(
     hoje = _date.today()
     ref_d = _integ_data(ref, hoje)
     ini_mes = ref_d.replace(day=1)
+    if ini:
+        ini_mes = _integ_data(ini, ini_mes)
+        if ini_mes > ref_d or (ref_d - ini_mes).days > 400:
+            raise _HTTPException(status_code=400, detail="Periodo invalido.")
     ini_ant = _integ_mes_anterior_ano(ini_mes)
     ref_ant = _integ_mes_anterior_ano(ref_d)
 
